@@ -35,6 +35,11 @@ def unlink_quiet(path) -> None:
         pass
 
 
+def unlink_chunk(path) -> None:
+    """Remove a chunk file. Monkeypatched by tests to simulate disk failure."""
+    os.unlink(str(path))
+
+
 def write_temp(tmp_dir: Path, data: bytes) -> Path:
     """Write *data* to a fresh temp file in *tmp_dir* (fsync'ed)."""
     fd, tmp = tempfile.mkstemp(dir=str(tmp_dir), prefix=".tmp-")

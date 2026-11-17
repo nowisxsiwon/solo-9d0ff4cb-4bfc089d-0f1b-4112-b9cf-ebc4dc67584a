@@ -11,6 +11,7 @@
 - 缺块可补传；摘要不符 **拒绝发布** 并提示重新创建任务
 - 多进程并发上传/提交、磁盘写失败、进程重启均不会发布残缺文件或产生两份成品
 - 已发布的包重启后仍可下载
+- **撤销任务**：仅上传中的任务可撤销；撤销后不能再续传或提交发布，已上传分块全部删除并回收空间；删除失败或进程重启后显示“待清理”，可继续清理至完成；任务编号保留供核对；已发布包不受影响、仍可下载
 
 ## 快速开始
 
@@ -41,15 +42,24 @@ DATA_DIR=data .venv/bin/uvicorn app.main:app --port 8000
 | GET | `/api/tasks/{id}` | 任务详情：`received_chunks` / `missing_chunks` / `state` |
 | PUT | `/api/tasks/{id}/chunks/{i}` | 上传第 i 块（1 MiB，最后一块按实际大小）。同内容重传返回 `deduplicated:true`；异内容 409 |
 | POST | `/api/tasks/{id}/finalize` | 核对分块+大小+摘要，通过则发布；缺块返回 409+`missing_chunks`；摘要不符标记 `failed` |
+| POST | `/api/tasks/{id}/cancel` | 撤销上传中的任务并回收分块空间。仅 `uploading` 可撤销（`published`/`failed` 返回 409）；重复调用幂等，返回当前清理状态 |
 | GET | `/api/tasks/{id}/download` | 下载已发布的包（未发布返回 409） |
 
-任务状态机：`uploading` → `published`（终态）/ `failed`（终态，摘要不符）。
+任务状态机：`uploading` → `published`（终态）/ `failed`（终态，摘要不符）/ `cancelling` → `cancelled`（终态，分块已全部回收）。
+
+撤销相关状态与字段：
+
+- `cancelling`：已受理撤销，清理未完成（分块删除失败或进程重启）。拒绝续传与提交，`cleanup_pending_chunks`/`cleanup_pending_count` 如实列出仍占用空间的分块（DB 行与磁盘文件取并集）。再次调用 cancel 即继续清理。
+- `cancelled`：所有分块行与文件均已删除，空间已回收；任务行（编号、文件名、摘要等）保留供核对。
+- 对 `cancelling`/`cancelled` 任务的分块上传与 finalize 一律返回 409。
 
 ## 一致性设计
 
 - **分块幂等**：`(task_id, chunk_index)` 主键。先写临时文件 → INSERT 抢主键 → 赢者原子改名落盘；撞主键则比对内容哈希，相同去重、不同 409 保留原块。
 - **发布原子性**：成品先在临时目录完整拼装并 fsync，**校验通过后**才 `os.replace` 原子改名到 published 路径；任何时刻 published 路径要么不存在、要么是完整成品。
 - **多进程互斥**：finalize 用 per-task `flock` 串行化；SQLite WAL + busy_timeout 处理并发写。两个进程同时提交，只会有一个完成校验-改名-置态，另一个读到已发布直接返回。
+- **撤销不残留**：分块上传、finalize、cancel 共用同一把 per-task `flock`，三类写操作在所有进程间互斥。正在传输的分块先于撤销完成；任务一旦进入 `cancelling/cancelled`，迟到分块在锁内重检状态即被 409 拒绝，DB 与磁盘都不会留下。撤销与提交竞争时，先抢到锁者生效：已撤销的任务永不发布，先发布的任务拒绝撤销且成品可下载。
+- **清理可中断、可续清**：清理逐块“先删文件、成功后再删 DB 行”，单块失败不影响其余块；有残留即保持 `cancelling`，绝不虚报已回收。重启后由 DB 行与磁盘文件取并集重建待清理清单，再次调用 cancel 清理至 `cancelled`；任务行始终保留（编号可核对）。
 - **崩溃恢复**：状态全在 SQLite（synchronous=FULL）与磁盘。重启后已收分块保留；DB 有记录但文件丢失的块（INSERT 后、改名前崩溃）在 finalize 时被发现并允许补传。
 - **磁盘写失败**：改名失败即回滚 DB 记录并返回 500，任务保持 `uploading`，不会产生半成品。
 
@@ -60,7 +70,8 @@ DATA_DIR=data .venv/bin/uvicorn app.main:app --port 8000
 ```
 
 - `tests/test_app.py`（14 项）：完整流程、续传、幂等去重、异内容拒绝、缺块补传、摘要拒绝、磁盘失败注入（chunk 上传 / finalize 两条路径）、重启恢复、空文件、参数校验。
-- `tests/test_live.py`（3 项）：两个 uvicorn 进程并发上传/并发提交同一任务、kill -9 后重启续传、已发布包重启后可下载、跨进程同块并发去重。
+- `tests/test_cancel.py`（10 项）：撤销回收全部分块、重复撤销幂等、部分上传撤销且编号保留、已发布/已拒绝任务不可撤销、删除失败后“待清理”与重试、重启后续清、DB 有行无文件的崩溃残留、旧版数据库迁移、空文件撤销。
+- `tests/test_live.py`（6 项）：两个 uvicorn 进程并发上传/并发提交同一任务、kill -9 后重启续传、已发布包重启后可下载、跨进程同块并发去重，以及撤销/上传/提交三向交错（无迟到分块、撤销后不可发布）、对流上传持续撤销、权限导致清理中断后 kill 重启再续清。
 
 ## 数据布局（`DATA_DIR`）
 

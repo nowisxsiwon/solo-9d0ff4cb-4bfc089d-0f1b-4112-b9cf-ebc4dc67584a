@@ -85,6 +85,36 @@ def create_app(data_dir=None) -> FastAPI:
             raise HTTPException(404, "task not found")
         return row
 
+    def _chunk_dir_indexes(task_id: str) -> set[int]:
+        """Chunk indexes physically present in the task's chunk directory."""
+        indexes = set()
+        chunk_dir = storage.chunks_dir / task_id
+        if not chunk_dir.is_dir():
+            return indexes
+        for p in chunk_dir.iterdir():
+            if p.name.endswith(".part"):
+                try:
+                    indexes.add(int(p.name[: -len(".part")]))
+                except ValueError:
+                    continue
+        return indexes
+
+    def remaining_cleanup(conn, task) -> list[int]:
+        """Indexes of chunk rows or chunk files still occupying space.
+
+        DB rows and on-disk files are reconciled, so a crash between the
+        two (in either order) is reported as still pending rather than
+        falsely claiming the space has been reclaimed.
+        """
+        if task["state"] != "cancelling":
+            return []
+        rows = conn.execute(
+            "SELECT chunk_index FROM chunks WHERE task_id = ?", (task["id"],)
+        ).fetchall()
+        remaining = {r["chunk_index"] for r in rows}
+        remaining |= _chunk_dir_indexes(task["id"])
+        return sorted(remaining)
+
     def status_payload(conn, task) -> dict:
         rows = conn.execute(
             "SELECT chunk_index FROM chunks WHERE task_id = ? ORDER BY chunk_index",
@@ -93,6 +123,7 @@ def create_app(data_dir=None) -> FastAPI:
         received = [r["chunk_index"] for r in rows]
         received_set = set(received)
         missing = [i for i in range(task["total_chunks"]) if i not in received_set]
+        pending = remaining_cleanup(conn, task)
         payload = {
             "task_id": task["id"],
             "filename": task["filename"],
@@ -106,6 +137,9 @@ def create_app(data_dir=None) -> FastAPI:
             "state": task["state"],
             "created_at": task["created_at"],
             "published_at": task["published_at"],
+            "cancelled_at": task["cancelled_at"],
+            "cleanup_pending_count": len(pending),
+            "cleanup_pending_chunks": pending,
         }
         if task["state"] == "published":
             payload["download_url"] = f"/api/tasks/{task['id']}/download"
@@ -151,22 +185,25 @@ def create_app(data_dir=None) -> FastAPI:
                 "SELECT t.*, (SELECT COUNT(*) FROM chunks c WHERE c.task_id = t.id)"
                 " AS received FROM tasks t ORDER BY created_at DESC"
             ).fetchall()
-            return {
-                "tasks": [
-                    {
-                        "task_id": r["id"],
-                        "filename": r["filename"],
-                        "size": r["size"],
-                        "sha256": r["sha256"],
-                        "total_chunks": r["total_chunks"],
-                        "received_count": r["received"],
-                        "state": r["state"],
-                        "created_at": r["created_at"],
-                        "published_at": r["published_at"],
-                    }
-                    for r in rows
-                ]
-            }
+            tasks = []
+            for r in rows:
+                item = {
+                    "task_id": r["id"],
+                    "filename": r["filename"],
+                    "size": r["size"],
+                    "sha256": r["sha256"],
+                    "total_chunks": r["total_chunks"],
+                    "received_count": r["received"],
+                    "state": r["state"],
+                    "created_at": r["created_at"],
+                    "published_at": r["published_at"],
+                    "cancelled_at": r["cancelled_at"],
+                    "cleanup_pending_count": 0,
+                }
+                if r["state"] == "cancelling":
+                    item["cleanup_pending_count"] = len(remaining_cleanup(conn, r))
+                tasks.append(item)
+            return {"tasks": tasks}
         finally:
             conn.close()
 
@@ -181,76 +218,85 @@ def create_app(data_dir=None) -> FastAPI:
     @app.put("/api/tasks/{task_id}/chunks/{index}")
     async def put_chunk(task_id: str, index: int, request: Request):
         data = await request.body()
-        conn = connect(storage.db_path)
+        # The same per-task flock as finalize/cancel serializes the three
+        # mutating operations across processes. A chunk already in flight
+        # when a cancel starts finishes first; once a task is cancelling or
+        # cancelled, no late chunk can be recorded in the DB or left on disk.
+        lock_file = open(storage.lock_path(task_id), "w")
         try:
-            task = get_task_or_404(conn, task_id)
-            if task["state"] != "uploading":
-                raise HTTPException(
-                    409, f"task is '{task['state']}'; not accepting chunks"
-                )
-            if not 0 <= index < task["total_chunks"]:
-                raise HTTPException(400, "chunk index out of range")
-            expected = _expected_chunk_size(task, index)
-            if len(data) != expected:
-                raise HTTPException(
-                    400, f"chunk size mismatch: expected {expected}, got {len(data)}"
-                )
-
-            digest = hashlib.sha256(data).hexdigest()
-            final_path = storage.chunk_path(task_id, index)
-            final_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = storage_mod.write_temp(storage.tmp_dir, data)
-
-            # Record first, then rename. The PRIMARY KEY serializes concurrent
-            # uploads of the same chunk across processes: exactly one INSERT
-            # wins, and only the winner's content reaches the final path.
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            conn = connect(storage.db_path)
             try:
-                conn.execute(
-                    "INSERT INTO chunks (task_id, chunk_index, sha256, size)"
-                    " VALUES (?,?,?,?)",
-                    (task_id, index, digest, len(data)),
-                )
-                inserted = True
-            except sqlite3.IntegrityError:
-                inserted = False
-
-            if not inserted:
-                row = conn.execute(
-                    "SELECT sha256 FROM chunks WHERE task_id = ? AND chunk_index = ?",
-                    (task_id, index),
-                ).fetchone()
-                if row["sha256"] != digest:
-                    storage_mod.unlink_quiet(tmp)
+                task = get_task_or_404(conn, task_id)
+                if task["state"] != "uploading":
                     raise HTTPException(
-                        409,
-                        "chunk already exists with different content;"
-                        " original chunk kept",
+                        409, f"task is '{task['state']}'; not accepting chunks"
                     )
-                if not final_path.exists():
-                    # Heal: row exists but a previous crash lost the file.
-                    try:
-                        storage_mod.replace(str(tmp), str(final_path))
-                        storage_mod.fsync_dir(final_path.parent)
-                    except OSError as exc:
-                        storage_mod.unlink_quiet(tmp)
-                        raise HTTPException(500, f"disk write failed: {exc}")
-                else:
-                    storage_mod.unlink_quiet(tmp)
-                return {"status": "ok", "index": index, "deduplicated": True}
+                if not 0 <= index < task["total_chunks"]:
+                    raise HTTPException(400, "chunk index out of range")
+                expected = _expected_chunk_size(task, index)
+                if len(data) != expected:
+                    raise HTTPException(
+                        400, f"chunk size mismatch: expected {expected}, got {len(data)}"
+                    )
 
-            try:
-                storage_mod.replace(str(tmp), str(final_path))
-                storage_mod.fsync_dir(final_path.parent)
-            except OSError as exc:
-                conn.execute(
-                    "DELETE FROM chunks WHERE task_id = ? AND chunk_index = ?",
-                    (task_id, index),
-                )
-                storage_mod.unlink_quiet(tmp)
-                raise HTTPException(500, f"disk write failed: {exc}")
-            return {"status": "ok", "index": index, "deduplicated": False}
+                digest = hashlib.sha256(data).hexdigest()
+                final_path = storage.chunk_path(task_id, index)
+                final_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = storage_mod.write_temp(storage.tmp_dir, data)
+
+                # Record first, then rename. The PRIMARY KEY serializes concurrent
+                # uploads of the same chunk across processes: exactly one INSERT
+                # wins, and only the winner's content reaches the final path.
+                try:
+                    conn.execute(
+                        "INSERT INTO chunks (task_id, chunk_index, sha256, size)"
+                        " VALUES (?,?,?,?)",
+                        (task_id, index, digest, len(data)),
+                    )
+                    inserted = True
+                except sqlite3.IntegrityError:
+                    inserted = False
+
+                if not inserted:
+                    row = conn.execute(
+                        "SELECT sha256 FROM chunks WHERE task_id = ? AND chunk_index = ?",
+                        (task_id, index),
+                    ).fetchone()
+                    if row["sha256"] != digest:
+                        storage_mod.unlink_quiet(tmp)
+                        raise HTTPException(
+                            409,
+                            "chunk already exists with different content;"
+                            " original chunk kept",
+                        )
+                    if not final_path.exists():
+                        # Heal: row exists but a previous crash lost the file.
+                        try:
+                            storage_mod.replace(str(tmp), str(final_path))
+                            storage_mod.fsync_dir(final_path.parent)
+                        except OSError as exc:
+                            storage_mod.unlink_quiet(tmp)
+                            raise HTTPException(500, f"disk write failed: {exc}")
+                    else:
+                        storage_mod.unlink_quiet(tmp)
+                    return {"status": "ok", "index": index, "deduplicated": True}
+
+                try:
+                    storage_mod.replace(str(tmp), str(final_path))
+                    storage_mod.fsync_dir(final_path.parent)
+                except OSError as exc:
+                    conn.execute(
+                        "DELETE FROM chunks WHERE task_id = ? AND chunk_index = ?",
+                        (task_id, index),
+                    )
+                    storage_mod.unlink_quiet(tmp)
+                    raise HTTPException(500, f"disk write failed: {exc}")
+                return {"status": "ok", "index": index, "deduplicated": False}
+            finally:
+                conn.close()
         finally:
-            conn.close()
+            lock_file.close()
 
     @app.post("/api/tasks/{task_id}/finalize")
     def finalize(task_id: str):
@@ -272,6 +318,12 @@ def create_app(data_dir=None) -> FastAPI:
                         409,
                         "task previously failed digest verification;"
                         " please create a new task",
+                    )
+                if task["state"] in ("cancelling", "cancelled"):
+                    raise HTTPException(
+                        409,
+                        f"task is '{task['state']}'; a cancelled task can never"
+                        " be published, please create a new task",
                     )
 
                 rows = conn.execute(
@@ -380,6 +432,86 @@ def create_app(data_dir=None) -> FastAPI:
                     "state": "published",
                     "download_url": f"/api/tasks/{task_id}/download",
                 }
+            finally:
+                conn.close()
+        finally:
+            lock_file.close()
+
+    def run_cleanup(conn, task) -> list[int]:
+        """Best-effort removal of all chunk rows and chunk files of a task.
+
+        Returns the indexes still occupying space. A failure on one chunk
+        never aborts the others: whatever can be removed is removed, and
+        the caller keeps the task in 'cancelling' so the operation can be
+        retried (also after a process restart) until the result is empty.
+        """
+        task_id = task["id"]
+        rows = conn.execute(
+            "SELECT chunk_index FROM chunks WHERE task_id = ?", (task_id,)
+        ).fetchall()
+        remaining = {r["chunk_index"] for r in rows}
+        remaining |= _chunk_dir_indexes(task_id)
+
+        for index in sorted(remaining):
+            path = storage.chunk_path(task_id, index)
+            if path.exists():
+                try:
+                    storage_mod.unlink_chunk(path)
+                except OSError:
+                    continue  # reported as pending again below; retry later
+            # Only drop the DB row once the file (if any) is gone, so space
+            # can never be reclaimed "on paper" while the file remains.
+            conn.execute(
+                "DELETE FROM chunks WHERE task_id = ? AND chunk_index = ?",
+                (task_id, index),
+            )
+
+        leftover = remaining_cleanup(conn, task)
+        if not leftover:
+            try:
+                (storage.chunks_dir / task_id).rmdir()
+                storage_mod.fsync_dir(storage.chunks_dir)
+            except OSError:
+                pass  # absent or unexpectedly non-empty; harmless
+        return leftover
+
+    @app.post("/api/tasks/{task_id}/cancel")
+    def cancel_task(task_id: str):
+        # Same lock as chunk upload and finalize: the three mutating
+        # operations on a task cannot interleave across processes.
+        lock_file = open(storage.lock_path(task_id), "w")
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            conn = connect(storage.db_path)
+            try:
+                task = get_task_or_404(conn, task_id)
+                if task["state"] == "uploading":
+                    conn.execute(
+                        "UPDATE tasks SET state = 'cancelling', cancelled_at = ?"
+                        " WHERE id = ?",
+                        (_now_iso(), task_id),
+                    )
+                    task = get_task_or_404(conn, task_id)
+                elif task["state"] in ("cancelling", "cancelled"):
+                    # Idempotent repeat: report the current cleanup state.
+                    pass
+                else:
+                    # Published packages stay downloadable; failed tasks are
+                    # terminal as well. Cancellation is refused.
+                    raise HTTPException(
+                        409,
+                        f"task is '{task['state']}'; only uploading tasks can"
+                        " be cancelled",
+                    )
+
+                leftover = run_cleanup(conn, task)
+                if not leftover and task["state"] == "cancelling":
+                    conn.execute(
+                        "UPDATE tasks SET state = 'cancelled' WHERE id = ?",
+                        (task_id,),
+                    )
+                task = get_task_or_404(conn, task_id)
+                return status_payload(conn, task)
             finally:
                 conn.close()
         finally:

@@ -23,6 +23,10 @@
   .st-uploading { background: #f0ad4e22; color: #b87a10; border: 1px solid #b87a1088; }
   .st-published { background: #2e7d3222; color: #2e7d32; border: 1px solid #2e7d3288; }
   .st-failed    { background: #c6282822; color: #c62828; border: 1px solid #c6282888; }
+  .st-cancelling { background: #6a1b9a22; color: #6a1b9a; border: 1px solid #6a1b9a88; }
+  .st-cancelled  { background: #5552; color: #777; border: 1px solid #8888; }
+  .btn-danger { color: #c62828; border-color: #c6282888; }
+  .btn-warn { color: #6a1b9a; border-color: #6a1b9a88; }
   .task { border: 1px solid #8884; border-radius: 8px; padding: 12px; margin: 10px 0; }
   .bar { height: 8px; background: #8883; border-radius: 4px; overflow: hidden; margin: 6px 0; }
   .bar > div { height: 100%; background: #2e7d32; width: 0; transition: width .2s; }
@@ -38,7 +42,8 @@
 <body>
 <h1>事故诊断包上传（1 MiB 分块 · 断点续传 · 校验后发布）</h1>
 <p class="muted">创建任务时提交文件大小与 SHA-256；分块上传，刷新或重开页面后可查看已收分块并补齐；
-提交完成时服务端核对分块、总大小与摘要，全部通过才开放下载。摘要不符将拒绝发布，需重新创建任务。</p>
+提交完成时服务端核对分块、总大小与摘要，全部通过才开放下载。摘要不符将拒绝发布，需重新创建任务。
+尚未发布（上传中）的任务可<b>撤销</b>：撤销后不能再续传或提交，已上传分块将被删除并回收空间；清理中断时显示“待清理”，可继续清理至完成。已发布的包仍可下载。</p>
 
 <section>
   <h2>1. 选择文件并创建任务</h2>
@@ -159,6 +164,11 @@ async function uploadMissing(taskId, file) {
     try {
       await putChunk(taskId, idx, blob);
     } catch (e) {
+      if (e.status === 409) {  // 任务被撤销等：停止续传，刷新为最新状态
+        if (msgEl) { msgEl.className = "msg err"; msgEl.textContent = "任务状态已变更（可能已撤销），停止续传。"; }
+        await refreshTasks();
+        return;
+      }
       if (msgEl) { msgEl.className = "msg err"; msgEl.textContent = `分块 ${idx} 上传失败: ${e.message}`; }
       await refreshTasks();
       return;
@@ -188,13 +198,33 @@ async function finalizeTask(taskId) {
   await refreshTasks();
 }
 
+async function cancelTask(taskId) {
+  const msgEl = document.querySelector(`#msg-${taskId}`);
+  if (!confirm("确认撤销该任务？已上传的分块将被删除并回收空间，撤销后不能再续传或提交发布。")) return;
+  const btn = document.querySelector(`#can-${taskId}`);
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api("POST", `/api/tasks/${taskId}/cancel`);
+    if (r.state === "cancelled") {
+      if (msgEl) { msgEl.className = "msg ok"; msgEl.textContent = "任务已撤销，分块空间已全部回收（任务编号保留供核对）。"; }
+    } else if (r.state === "cancelling") {
+      if (msgEl) { msgEl.className = "msg err"; msgEl.textContent = `清理未完成，尚有 ${r.cleanup_pending_count} 个分块待清理，可点击“继续清理”重试。`; }
+    }
+  } catch (e) {
+    if (msgEl) { msgEl.className = "msg err"; msgEl.textContent = "撤销失败: " + e.message; }
+  }
+  await refreshTasks();
+}
+
 function taskCard(t) {
   const div = document.createElement("div");
   div.className = "task";
   const pct = t.total_chunks ? Math.round(100 * t.received_count / t.total_chunks) : 100;
+  const stateText = {uploading:"上传中",published:"已发布",failed:"已拒绝",
+                     cancelling:"待清理",cancelled:"已撤销"}[t.state] || t.state;
   div.innerHTML = `
     <div><b>${t.filename}</b> · ${fmtSize(t.size)}
-      <span class="badge st-${t.state}">${{uploading:"上传中",published:"已发布",failed:"已拒绝"}[t.state]}</span></div>
+      <span class="badge st-${t.state}">${stateText}</span></div>
     <div class="mono muted">id: ${t.task_id}<br>sha256: ${t.sha256}</div>
     <div class="bar"><div id="bar-${t.task_id}" style="width:${pct}%"></div></div>
     <div class="muted">分块 ${t.received_count}/${t.total_chunks}</div>
@@ -202,9 +232,14 @@ function taskCard(t) {
     <div class="row">
       ${t.state === "uploading" ? `
         <label>选择文件续传 <input type="file" id="re-${t.task_id}" style="display:none"></label>
-        <button id="fin-${t.task_id}">提交完成</button>` : ""}
+        <button id="fin-${t.task_id}">提交完成</button>
+        <button id="can-${t.task_id}" class="btn-danger">撤销任务</button>` : ""}
       ${t.state === "published" ? `<a class="dl" href="/api/tasks/${t.task_id}/download">下载 ${t.filename}</a>` : ""}
       ${t.state === "failed" ? `<span class="msg err">摘要校验未通过，已拒绝发布，请重新创建任务。</span>` : ""}
+      ${t.state === "cancelling" ? `
+        <button id="can-${t.task_id}" class="btn-warn">继续清理（待清理 ${t.cleanup_pending_count} 块）</button>
+        <span class="msg err">撤销清理未完成，空间尚未全部回收；不可续传或提交，可重试清理至完成。</span>` : ""}
+      ${t.state === "cancelled" ? `<span class="muted">任务已撤销，分块空间已回收。任务编号保留供核对。</span>` : ""}
     </div>
     <div class="msg" id="msg-${t.task_id}"></div>`;
   if (t.state === "uploading") {
@@ -213,6 +248,10 @@ function taskCard(t) {
       if (f) uploadMissing(t.task_id, f);
     };
     div.querySelector(`#fin-${t.task_id}`).onclick = () => finalizeTask(t.task_id);
+    div.querySelector(`#can-${t.task_id}`).onclick = () => cancelTask(t.task_id);
+  }
+  if (t.state === "cancelling") {
+    div.querySelector(`#can-${t.task_id}`).onclick = () => cancelTask(t.task_id);
   }
   return div;
 }
